@@ -391,11 +391,23 @@ def _select_for_admission(spec: dict, sel_kwargs: dict | None = None):
             failures=failed_models,  # image scorer normalizes strings
         )
 
-    # Text path: preserve next_task()'s rich kwargs; only add failures.
+    # Text path: preserve next_task()'s rich kwargs; add failures and
+    # exclusions. Admission's pick is stamped as llm_call.selected_model and
+    # the dispatcher trusts it, so exclusions carried by a raw_dispatch
+    # envelope (e.g. the 2nd grade reviewer excluding the grader that just
+    # emitted garbage) must be honoured HERE or they are never applied.
     kw = dict(sel_kwargs or {})
     kw.setdefault("agent_type", spec.get("agent_type", ""))
     kw.setdefault("task", kw.get("agent_type", spec.get("agent_type", "")))
     kw["failures"] = [Failure(model=n, reason="prior_admission") for n in failed_models]
+    llm_call = ctx.get("llm_call") if isinstance(ctx.get("llm_call"), dict) else {}
+    excluded = list(dict.fromkeys(
+        list(kw.get("exclude_models") or [])
+        + list(ctx.get("exclude_models") or [])
+        + list(llm_call.get("exclude_models") or [])
+    ))
+    if excluded:
+        kw["exclude_models"] = excluded
     return fatih_hoca.select(**kw)
 
 

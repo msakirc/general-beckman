@@ -7,7 +7,7 @@ name = "general_beckman"
 version = "0.1.0"
 description = "Task master for KutAI: SQLite task queue, admission against model and quota pressure, retries and dead-letter queue."
 readme = "README.md"
-license = "MIT"
+license = "LicenseRef-PolyForm-Strict-1.0.0"
 authors = [{ name = "Sakir Cimen" }]
 keywords = ["task-queue", "orchestration", "scheduler", "ai-agents", "sqlite", "kutai"]
 classifiers = [

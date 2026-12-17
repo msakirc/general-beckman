@@ -84,3 +84,30 @@ async def test_queue_profile_projects_tokens_and_calls(monkeypatch):
         # projected_tokens = (10k+100k)*12 = 1.32M
         assert profile.projected_tokens >= 1_000_000
         assert profile.projected_calls >= 12
+
+
+@pytest.mark.asyncio
+async def test_queue_profile_llm_ready_count_excludes_image_and_mechanical(monkeypatch):
+    """total_ready_count counts every ready task — including the image task
+    being admitted — so the image scorer needs llm_ready_count to tell
+    whether LLM work is actually waiting for the GPU."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "test.db"
+        async with aiosqlite.connect(str(db_path)) as conn:
+            await _setup_tasks_table(conn)
+            rows = [
+                (1, "analyst", "{}"),
+                (2, "image", "{}"),                                   # /image
+                (3, "coder", '{"image_call": {"prompt": "x"}}'),     # image envelope
+                (4, "mechanical", "{}"),
+            ]
+            for tid, agent, ctx in rows:
+                await conn.execute(
+                    "INSERT INTO tasks (id, status, agent_type, depends_on, context) "
+                    "VALUES (?, 'pending', ?, '[]', ?)", (tid, agent, ctx))
+            await conn.commit()
+        from general_beckman.queue_profile_push import build_profile, _reset_cache_for_tests
+        _reset_cache_for_tests()
+        profile = await build_profile(str(db_path))
+        assert profile.total_ready_count == 4
+        assert profile.llm_ready_count == 1

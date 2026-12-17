@@ -113,9 +113,13 @@ async def build_profile(db_path: str | None = None) -> QueueProfile:
     projected_tokens = 0
     projected_calls = 0
     hard = 0
+    llm_ready = 0
 
     for shim in unblocked:
         ctx = shim.context if isinstance(shim.context, dict) else {}
+        # Image (diffusion) and mechanical (no-model) tasks never need the LLM.
+        if not (shim.agent_type in ("image", "mechanical") or ctx.get("image_call")):
+            llm_ready += 1
         d = ctx.get("difficulty")
         if d is None and "classification" in ctx and isinstance(ctx["classification"], dict):
             d = ctx["classification"].get("difficulty")
@@ -141,6 +145,7 @@ async def build_profile(db_path: str | None = None) -> QueueProfile:
         by_capability=by_capability,
         projected_tokens=projected_tokens,
         projected_calls=projected_calls,
+        llm_ready_count=llm_ready,
     )
 
 

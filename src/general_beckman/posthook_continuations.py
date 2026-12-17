@@ -127,6 +127,15 @@ def _only_completeness_failed(verdict) -> bool:
     )
 
 
+def _result_finish_reason(result: dict) -> "str | None":
+    """Provider stop reason of the reviewer child (same dual shape as
+    _result_model). ``"length"`` means the grade was cut off, not unparseable."""
+    inner = (result or {}).get("result")
+    if isinstance(inner, dict) and "finish_reason" in inner:
+        return inner.get("finish_reason")
+    return (result or {}).get("finish_reason")
+
+
 def _result_model(result: dict) -> str:
     """Pull the reviewer child's chosen model from the child RESULT.
 
@@ -212,6 +221,8 @@ async def _grade_resume(child_task_id: int, result: dict, state: dict) -> None:
             logger.info(
                 "grade parse-fail attempt 0 — chaining 2nd reviewer child",
                 source_id=source_task_id, excluded=model,
+                finish_reason=_result_finish_reason(result),
+                out_chars=len(raw_text or ""),
             )
             await _enqueue_grade_child(
                 source_task_id, exclusions=exclusions, attempt=1,
@@ -229,6 +240,9 @@ async def _grade_resume(child_task_id: int, result: dict, state: dict) -> None:
                 "grader incapable but shape verify passed — auto-PASS "
                 "(completeness proven, LLM grade unavailable)",
                 source_id=source_task_id,
+                model=_result_model(result),
+                finish_reason=_result_finish_reason(result),
+                out_chars=len(raw_text or ""),
             )
             await _apply_posthook_verdict(
                 {"id": child_task_id},

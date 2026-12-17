@@ -1764,6 +1764,152 @@ async def reconcile_stranded_posthook_chains() -> int:
     return redriven
 
 
+_ORPHAN_POSTHOOK_QUIET_S = 600
+_TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "cancelled", "skipped"})
+
+
+async def _orphaned_pending_kinds(sid: int, ctx: dict, started_at,
+                                  quiet_s: int) -> list[str]:
+    """Pending gating kinds of an ungraded source with nothing alive behind
+    them, or [] while the source is not yet quiet for ``quiet_s`` seconds.
+
+    Alive = a non-terminal mechanical post-hook task (context carries
+    ``source_task_id`` + ``posthook_kind``) OR a pending ``posthook.*``
+    continuation (LLM kinds: grade / code_review / summary:* ...) for the
+    kind. Quiet clock = newest of the source's started_at and every
+    post-hook task / continuation row for it — a request loop still blocked
+    on the write lock keeps producing rows, so it is never raced.
+    """
+    import json as _json
+    from dabidabi import get_db
+    from dabidabi.times import from_db, utc_now
+
+    pending = [k for k in (ctx.get("_pending_posthooks") or [])
+               if isinstance(k, str)]
+    if not pending or not started_at:
+        return []
+    try:
+        if (utc_now() - from_db(str(started_at))).total_seconds() < quiet_s:
+            return []  # cheap early-out before any scan
+    except (ValueError, TypeError):
+        return []
+    db = await get_db()
+    stamps = [started_at]
+    live: set[str] = set()
+    # Only the CURRENT attempt's post-hooks matter, and they are created after
+    # it started: bound the scan on the indexed created_at (workflow sources
+    # are created at mission start, so an id bound would scan the whole
+    # mission's backlog). The two LIKE spellings pin this exact source id.
+    cur = await db.execute(
+        "SELECT status, context, created_at, completed_at FROM tasks "
+        "WHERE created_at >= ? AND id > ? AND (context LIKE ? OR context LIKE ?)",
+        (str(started_at), sid,
+         f'%"source_task_id": {sid},%', f'%"source_task_id": {sid}}}%'),
+    )
+    for status, raw, created_at, completed_at in await cur.fetchall():
+        try:
+            pctx = _json.loads(raw) if isinstance(raw, str) else (raw or {})
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(pctx, dict) or pctx.get("source_task_id") != sid:
+            continue
+        stamps += [created_at, completed_at]
+        if status not in _TERMINAL_TASK_STATUSES and pctx.get("posthook_kind"):
+            live.add(pctx["posthook_kind"])
+    ccur = await db.execute(
+        "SELECT status, state_json, created_at FROM continuations "
+        "WHERE resume_name LIKE 'posthook.%' AND (state_json LIKE ? "
+        "OR state_json LIKE ?)",
+        (f'%"source_task_id": {sid},%', f'%"source_task_id": {sid}}}%'),
+    )
+    for status, sj, created_at in await ccur.fetchall():
+        try:
+            st = _json.loads(sj) if isinstance(sj, str) else (sj or {})
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(st, dict) or st.get("source_task_id") != sid:
+            continue
+        stamps.append(created_at)
+        if status == "pending" and st.get("kind"):
+            live.add(st["kind"])
+
+    newest = None
+    for s in stamps:
+        if not s:
+            continue
+        try:
+            dt = from_db(str(s))
+        except (ValueError, TypeError):
+            continue
+        newest = dt if newest is None or dt > newest else newest
+    if newest is None or (utc_now() - newest).total_seconds() < quiet_s:
+        return []
+    return [k for k in pending if k not in live]
+
+
+async def reconcile_orphaned_pending_posthooks(
+    quiet_s: int = _ORPHAN_POSTHOOK_QUIET_S,
+) -> int:
+    """Re-request gating post-hooks parked in ``_pending_posthooks`` with no
+    task or continuation behind them.
+
+    ``_apply_request_posthook_locked`` parks the kind on the source BEFORE
+    ``add_task`` spawns its task. If that add_task raises (m92 1.0c,
+    2026-12-13: "database is locked" after the 60s busy_timeout) the
+    on_task_finished action loop aborts and every later kind is never
+    requested either. The source then hangs 'ungraded' for good: the sweep
+    safety net leaves rows with pending post-hooks alone (promoting would
+    bypass the gate) and ``reconcile_stranded_posthook_chains`` only covers a
+    non-empty ``_posthook_queue``. The same state follows a verdict apply
+    that failed after its check task finished.
+
+    Fail-closed: the kind stays pending until a REAL verdict lands; this pass
+    only re-spawns the check (deterministic mechanical checks re-run safely;
+    LLM kinds respawn their child). Chain-cursor sources are left to the
+    chain reconciler. Returns the number of kinds re-requested.
+    """
+    import json as _json
+    from dabidabi import get_db, get_task
+
+    db = await get_db()
+    cur = await db.execute(
+        "SELECT id FROM tasks WHERE status='ungraded' "
+        "AND context LIKE '%_pending_posthooks%'"
+    )
+    ids = [int(r[0]) for r in await cur.fetchall()]
+    requested = 0
+    for sid in ids:
+        try:
+            async with _source_verdict_guard(sid):
+                source = await get_task(sid)
+                if source is None or source.get("status") != "ungraded":
+                    continue
+                ctx = _parse_ctx(source)
+                if ctx.get("_posthook_queue"):
+                    continue  # owned by reconcile_stranded_posthook_chains
+                orphans = await _orphaned_pending_kinds(
+                    sid, ctx, source.get("started_at"), quiet_s)
+                for kind in orphans:
+                    logger.warning(
+                        "reconcile: re-requesting orphaned pending post-hook",
+                        source_id=sid, kind=kind,
+                    )
+                    await _apply_request_posthook_locked(
+                        source, RequestPostHook(
+                            source_task_id=sid, kind=kind, source_ctx={}),
+                    )
+                    requested += 1
+                    source = await get_task(sid) or source
+            await _fire_source_continuation(sid)
+        except Exception as exc:  # noqa: BLE001 — one bad row must not abort the sweep
+            logger.warning("reconcile: orphaned post-hook re-request failed",
+                           source_id=sid, error=str(exc))
+    if requested:
+        logger.info("reconcile: re-requested orphaned pending post-hooks",
+                    count=requested)
+    return requested
+
+
 async def _complete_source_if_no_pending(source_task_id: int, ctx: dict) -> None:
     """Complete an ungraded source whose post-hook chain drained with no gating
     kind left pending.
